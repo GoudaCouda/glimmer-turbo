@@ -138,6 +138,7 @@ Already have the two model files? `MODELS=/path/to/folder ./install.sh`, and the
 | `GLIMMER_CHAT_CACHE` | 1 | for several chats with a long shared system prompt: keeps them in the prompt cache so that switching between them reads less again. 0 uses llama.cpp's cache rules |
 | `SPEC_TREE_TOTAL` | 32 | with several slots: how many guesses all draft trees of one step may have together. Above 32 the kernels read the weights twice |
 | `GGML_CUDA_U4_PROMPT_BITS` | not set | `8,12,12` reads prompts about 15 % faster by rounding part of the calculation to 8 instead of 12 bits (by KarmaKomodo). `8` rounds all of it: about 30 % faster, but clearly less accurate. **Both change the output a little**, see [below](#does-it-change-the-output) |
+| `LLAMA_DFLASH_CONV_Q4U` | 0 | 1 quantizes the DFlash-2 drafter's 10 BF16 `conv_proj` layers to `Q4_U` at load time (1-step LS asymmetric INT4). Saves ~150 MiB VRAM and ~265 us/step drafter latency; lossless via target rejection sampling |
 
 To keep chats over a restart of the server, create a private folder once with `mkdir -p -m 700 ~/.cache/glimmer-prompts`, then use
 `./run.sh --cache-disk ~/.cache/glimmer-prompts --cache-disk-max-size 6144`. Stop the server with Ctrl+C (once) and it saves them;

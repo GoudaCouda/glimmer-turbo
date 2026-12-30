@@ -1,0 +1,228 @@
+diff --git a/ggml/src/ggml-cuda/dflash2-fuse.cu b/ggml/src/ggml-cuda/dflash2-fuse.cu
+index 4acd765..4711ac5 100644
+--- a/ggml/src/ggml-cuda/dflash2-fuse.cu
++++ b/ggml/src/ggml-cuda/dflash2-fuse.cu
+@@ -264,7 +264,9 @@ static int d2_fuse_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * g,
+     if (im < g->n_nodes && g->nodes[im]->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(g->nodes[im], 2) != 0) {
+         im = d2_next(g, im); // computed by the lattice op
+     }
+-    ggml_tensor * mm = d2_is(g, im, GGML_OP_MUL_MAT) && g->nodes[im]->src[1] == out && ggml_cuda_bf16_supported(g->nodes[im]) ? g->nodes[im] : nullptr;
++    ggml_tensor * mm_bf16 = d2_is(g, im, GGML_OP_MUL_MAT) && g->nodes[im]->src[1] == out && ggml_cuda_bf16_supported(g->nodes[im]) ? g->nodes[im] : nullptr;
++    ggml_tensor * mm_u4   = !mm_bf16 && d2_is(g, im, GGML_OP_MUL_MAT) && g->nodes[im]->src[1] == out && ggml_cuda_u4_is_mm(g->nodes[im]) ? g->nodes[im] : nullptr;
++    ggml_tensor * mm      = mm_bf16 ? mm_bf16 : mm_u4;
+     if (!conv && !mm) {
+         return 0;
+     }
+@@ -272,7 +274,7 @@ static int d2_fuse_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * g,
+     memcpy(&eps, g->nodes[in]->op_params, sizeof(float));
+ 
+     ggml_cuda_pool_alloc<bf16_act> act(ctx.pool());
+-    if (mm) {
++    if (mm_bf16) {
+         act.alloc(n/64);
+     }
+     const ggml_cuda_kernel_launch_params params(dim3(ggml_nrows(out), 1, 1), dim3(1024, 1, 1), 0, ctx.stream());
+@@ -285,8 +287,10 @@ static int d2_fuse_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * g,
+     } else {
+         launch(d2_norm<false, false>, d2_conv{});
+     }
+-    if (mm) {
+-        ggml_cuda_bf16_mul_mat(ctx, mm, act.ptr);
++    if (mm_bf16) {
++        ggml_cuda_bf16_mul_mat(ctx, mm_bf16, act.ptr);
++    } else if (mm_u4) {
++        ggml_cuda_u4_mul_mat(ctx, mm_u4);
+     }
+     return (mm ? im : in + 1) - i;
+ }
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 3e5216c..9d15b25 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1222,6 +1222,11 @@ static bool q4u_enabled() {
+     return env == nullptr || atoi(env) != 0;
+ }
+ 
++static bool dflash_conv_q4u_enabled() {
++    const char * env = getenv("LLAMA_DFLASH_CONV_Q4U");
++    return env != nullptr && atoi(env) != 0;
++}
++
+ static constexpr size_t Q4U_READ_BLOCKS = 32*1024*1024/Q4K_BLOCK_SIZE; // blocks per read from a file that is not mapped
+ 
+ bool llama_model_loader::can_be_q4u(const llama_tensor_weight & w) {
+@@ -1496,6 +1501,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+                 *t_meta = t_q4u;
+             }
+         }
++        if (t_meta->type == GGML_TYPE_BF16 && op == GGML_OP_MUL_MAT && !no_alloc && !files.empty() && !scale_meta &&
++                buft_dev && ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU && buft == ggml_backend_dev_buffer_type(buft_dev) &&
++                q4u_enabled() && dflash_conv_q4u_enabled() && strstr(t_meta->name, "conv_proj") != nullptr &&
++                t_meta->ne[0] % 256 == 0 && t_meta->ne[1] % 16 == 0) {
++            ggml_tensor t_q4u = *t_meta;
++            t_q4u.type  = GGML_TYPE_Q4_U;
++            t_q4u.nb[0] = ggml_type_size(GGML_TYPE_Q4_U);
++            t_q4u.nb[1] = ggml_row_size(GGML_TYPE_Q4_U, t_q4u.ne[0]);
++            t_q4u.nb[2] = t_q4u.nb[3] = t_q4u.nb[1]*t_q4u.ne[1];
++            if (weight_buft_supported(hparams, &t_q4u, nullptr, op, buft, buft_dev)) {
++                *t_meta = t_q4u;
++                LLAMA_LOG_INFO("%s: quantizing BF16 '%s' (%lldx%lld) -> Q4_U\n", __func__, t_meta->name, (long long) t_meta->ne[0], (long long) t_meta->ne[1]);
++            }
++        }
+ 
+         return buft;
+     };
+@@ -1939,6 +1958,24 @@ bool llama_model_loader::load_all_data(
+         }
+     };
+ 
++    const auto load_q4u_bf16 = [](ggml_tensor * cur, const std::function<const uint8_t *(size_t, size_t)> & get) {
++        const int64_t nu       = cur->ne[0]/256;
++        const int64_t n_groups = cur->ne[1]/16;
++        const int64_t n_slice  = std::clamp<int64_t>(32*1024*1024/(nu*16*133), 1, n_groups);
++        std::vector<uint8_t> tmp(n_slice*nu*16*133);
++        for (int64_t i = 0; i < n_groups; i += n_slice) {
++            const int64_t n  = std::min(n_slice, n_groups - i);
++            const size_t  nb = n*nu*16;
++            const size_t  ib = i*nu*16;
++            const size_t  nt = n_groups*nu*16;
++            q4u_from_bf16((const uint16_t *) get(ib*256*sizeof(uint16_t), nb*256*sizeof(uint16_t)), nu, n,
++                          (uint32_t *) tmp.data(), (uint32_t *) (tmp.data() + nb*128), tmp.data() + nb*132);
++            ggml_backend_tensor_set(cur, tmp.data(),          ib*128,        nb*128);
++            ggml_backend_tensor_set(cur, tmp.data() + nb*128, nt*128 + ib*4, nb*4);
++            ggml_backend_tensor_set(cur, tmp.data() + nb*132, nt*132 + ib,   nb);
++        }
++    };
++
+     for (struct ggml_tensor * cur : tensors) {
+         const auto * weight = get_weight(ggml_get_name(cur));
+         if (weight == nullptr) {
+@@ -1956,6 +1993,7 @@ bool llama_model_loader::load_all_data(
+ 
+         const bool from_mapping = use_mmap || lazy.has(cur);
+         const bool to_q4u       = cur->type == GGML_TYPE_Q4_U && weight->tensor->type == GGML_TYPE_Q4_K;
++        const bool to_q4u_bf16  = cur->type == GGML_TYPE_Q4_U && weight->tensor->type == GGML_TYPE_BF16;
+ 
+         if (from_mapping) {
+             const auto & mapping = mappings.at(weight->idx);
+@@ -1982,6 +2020,11 @@ bool llama_model_loader::load_all_data(
+                 size_done += n_size;
+                 continue;
+             }
++            if (to_q4u_bf16) {
++                load_q4u_bf16(cur, [&](size_t offs, size_t) { return (const uint8_t *) data + offs; });
++                size_done += n_size;
++                continue;
++            }
+ 
+             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
+             if (buf_mmap && cur->data == nullptr) {
+@@ -2011,6 +2054,15 @@ bool llama_model_loader::load_all_data(
+                 }
+                 return (const uint8_t *) buf.data();
+             });
++        } else if (to_q4u_bf16) {
++            const auto & file = files.at(weight->idx);
++            std::vector<uint8_t> buf;
++            load_q4u_bf16(cur, [&](size_t offs, size_t size) {
++                buf.resize(std::max(buf.size(), size));
++                file->seek(weight->offs + offs, SEEK_SET);
++                file->read_raw(buf.data(), size);
++                return (const uint8_t *) buf.data();
++            });
+         } else {
+             const auto & file = files.at(weight->idx);
+ 
+diff --git a/src/llama-q4u.h b/src/llama-q4u.h
+index 0593e42..552aaa8 100644
+--- a/src/llama-q4u.h
++++ b/src/llama-q4u.h
+@@ -5,6 +5,7 @@
+ #include "ggml.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <atomic>
+ #include <cstdint>
+ #include <cstring>
+@@ -69,3 +70,80 @@ static inline void q4u_from_q4k(const uint8_t * data, int64_t nu, int64_t n_grou
+         }
+     });
+ }
++
++// converts groups of 16 BF16 rows (nu*256 cols per row) to GGML_TYPE_Q4_U via 1-step LS-refined asymmetric 4-bit quantization
++static inline void q4u_from_bf16(const uint16_t * data, int64_t nu, int64_t n_groups, uint32_t * xq, uint32_t * xd, uint8_t * xm) {
++    q4u_parallel_for(n_groups, [&](int64_t ig) {
++        for (int64_t i = 0; i < 16*nu; ++i) {
++            const int64_t    r = i/nu, u = i%nu;
++            const uint16_t * b = data + (ig*16*nu + i)*256;
++            float w[256];
++            float wmin = 1e30f, wmax = -1e30f, wmean = 0.0f;
++            for (int k = 0; k < 256; ++k) {
++                uint32_t bits = (uint32_t) b[k] << 16;
++                memcpy(&w[k], &bits, sizeof(float));
++                wmin = std::min(wmin, w[k]);
++                wmax = std::max(wmax, w[k]);
++                wmean += w[k];
++            }
++            wmean *= (1.0f/256.0f);
++
++            float d = (wmax - wmin)*(1.0f/15.0f);
++            uint8_t q[256];
++            if (d > 1e-12f) {
++                const float id = 1.0f/d;
++                float qmean = 0.0f;
++                for (int k = 0; k < 256; ++k) {
++                    int qi = (int) std::lrintf((w[k] - wmin)*id);
++                    qi = std::clamp(qi, 0, 15);
++                    q[k] = (uint8_t) qi;
++                    qmean += (float) qi;
++                }
++                qmean *= (1.0f/256.0f);
++                float num = 0.0f, den = 0.0f;
++                for (int k = 0; k < 256; ++k) {
++                    const float dq = (float) q[k] - qmean;
++                    num += dq*(w[k] - wmean);
++                    den += dq*dq;
++                }
++                if (den > 1e-12f && num > 0.0f) {
++                    d    = num/den;
++                    wmin = wmean - d*qmean;
++                }
++                const ggml_fp16_t d16    = ggml_fp32_to_fp16(d);
++                const ggml_fp16_t dmin16 = ggml_fp32_to_fp16(-wmin);
++                const float df    = ggml_fp16_to_fp32(d16);
++                const float wminf = -ggml_fp16_to_fp32(dmin16);
++                const float idf   = df > 1e-12f ? 1.0f/df : 0.0f;
++                for (int k = 0; k < 256; ++k) {
++                    int qi = (int) std::lrintf((w[k] - wminf)*idf);
++                    q[k] = (uint8_t) std::clamp(qi, 0, 15);
++                }
++                xd[(ig*nu + u)*16 + r] = (uint32_t) d16 | ((uint32_t) dmin16 << 16);
++                xm[(ig*nu + u)*16 + r] = 1;
++            } else {
++                memset(q, 0, sizeof(q));
++                const ggml_fp16_t d16    = ggml_fp32_to_fp16(0.0f);
++                const ggml_fp16_t dmin16 = ggml_fp32_to_fp16(-wmin);
++                xd[(ig*nu + u)*16 + r] = (uint32_t) d16 | ((uint32_t) dmin16 << 16);
++                xm[(ig*nu + u)*16 + r] = 1;
++            }
++
++            uint8_t qs[128];
++            for (int j = 0; j < 4; ++j) {
++                for (int l = 0; l < 32; ++l) {
++                    qs[32*j + l] = (uint8_t) (q[64*j + l] | (q[64*j + 32 + l] << 4));
++                }
++            }
++            for (int j = 0; j < 4; ++j) {
++                uint32_t qw[8];
++                memcpy(qw, qs + 32*j, 32);
++                for (int t = 0; t < 4; ++t) {
++                    uint32_t * x = xq + ((ig*nu + u)*128 + j*32 + (r%8)*4 + t)*4 + r/8;
++                    x[0] = qw[t]     ^ 0x88888888u;
++                    x[2] = qw[t + 4] ^ 0x88888888u;
++                }
++            }
++        }
++    });
++}

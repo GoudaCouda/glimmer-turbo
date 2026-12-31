@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cuda/u4-prompt.cuh b/ggml/src/ggml-cuda/u4-prompt.cuh
-index 7acd5a2..046c4b1 100644
+index 7acd5a27c..45e579dae 100644
 --- a/ggml/src/ggml-cuda/u4-prompt.cuh
 +++ b/ggml/src/ggml-cuda/u4-prompt.cuh
 @@ -1,8 +1,8 @@
@@ -19,7 +19,7 @@ index 7acd5a2..046c4b1 100644
  
 -template <int P, int nt, int N, int NW, bool swiglu, int D = 2>
 -static __global__ void __launch_bounds__(NW*32) u4_mul_mat_wide(
-+template <int P, int nt, int N, int NW, bool swiglu, int D = 2, int PRELOAD = 128, bool STREAM_B = true>
++template <int P, int nt, int N, int NW, bool swiglu, int D = 2, int PRELOAD = 128>
 +static __global__ void __launch_bounds__(NW*32, 1) u4_mul_mat_wide(
          const __grid_constant__ u4_mats mats, const u4_act<P> * act, const int act_ncg, const int nu, const int ncol) {
      extern __shared__ float shmem[];
@@ -112,7 +112,7 @@ index 7acd5a2..046c4b1 100644
          }
  
          const unsigned int ybase = ggml_cuda_cvta_generic_to_shared((void *) buf);
-@@ -133,30 +117,59 @@ static __global__ void __launch_bounds__(NW*32) u4_mul_mat_wide(
+@@ -133,30 +117,29 @@ static __global__ void __launch_bounds__(NW*32) u4_mul_mat_wide(
  #pragma unroll
          for (int c = 0; c < N; c++) {
              const unsigned int y = ybase + c*ASIZE;
@@ -125,72 +125,37 @@ index 7acd5a2..046c4b1 100644
 -            const float4 s = *(const float4 *) &si;
 +            const float4 s  = *(const float4 *) &si;
              int q[nt][4] = {};
-+            if constexpr (STREAM_B) {
  #pragma unroll
--            for (int p = P - 1; p >= 0; p--) {
-+                for (int p = P - 1; p >= 0; p--) {
-+                    if (p < P - 1) {
+             for (int p = P - 1; p >= 0; p--) {
++                if (p < P - 1) {
  #pragma unroll
 -                for (int i = 0; i < nt*4; i++) {
 -                    (&q[0][0])[i] <<= 4;
-+                        for (int i = 0; i < nt*4; i++) {
-+                            (&q[0][0])[i] <<= 4;
-+                        }
-+                    }
-+                    const int4 b0 = u4_load_shared(y + ((2*p)*32 + lane)*16);
-+                    const int4 b1 = u4_load_shared(y + ((2*p + 1)*32 + lane)*16);
-+#pragma unroll
-+                    for (int j = 0; j < 4; j++) {
-+                        const int b_lo = (j == 0) ? b0.x : (j == 1) ? b0.z : (j == 2) ? b1.x : b1.z;
-+                        const int b_hi = (j == 0) ? b0.y : (j == 1) ? b0.w : (j == 2) ? b1.y : b1.w;
-+#pragma unroll
-+                        for (int k = 0; k < nt; k++) {
-+                            if (p == P - 1) {
-+                                u4_mma<true >(q[k], x[k][j], b_lo, b_hi);
-+                            } else {
-+                                u4_mma<false>(q[k], x[k][j], b_lo, b_hi);
-+                            }
-+                        }
++                    for (int i = 0; i < nt*4; i++) {
++                        (&q[0][0])[i] <<= 4;
 +                    }
                  }
-+            } else {
-+                int4 b[P][2];
-+#pragma unroll
-+                for (int p = 0; p < 2*P; p++) {
-+                    b[p/2][p%2] = u4_load_shared(y + (p*32 + lane)*16);
-+                }
-+#pragma unroll
-+                for (int p = P - 1; p >= 0; p--) {
-+                    if (p < P - 1) {
-+#pragma unroll
-+                        for (int i = 0; i < nt*4; i++) {
-+                            (&q[0][0])[i] <<= 4;
-+                        }
-+                    }
++                const int4 b0 = u4_load_shared(y + ((2*p)*32 + lane)*16);
++                const int4 b1 = u4_load_shared(y + ((2*p + 1)*32 + lane)*16);
  #pragma unroll
--                for (int j = 0; j < 4; j++) {
+                 for (int j = 0; j < 4; j++) {
 -                    const int4 & bj = b[p][j/2];
 -                    const int b0 = j%2 ? bj.z : bj.x, b1 = j%2 ? bj.w : bj.y;
-+                    for (int j = 0; j < 4; j++) {
-+                        const int4 & bj = b[p][j/2];
-+                        const int b0 = j%2 ? bj.z : bj.x, b1 = j%2 ? bj.w : bj.y;
++                    const int b_lo = (j == 0) ? b0.x : (j == 1) ? b0.z : (j == 2) ? b1.x : b1.z;
++                    const int b_hi = (j == 0) ? b0.y : (j == 1) ? b0.w : (j == 2) ? b1.y : b1.w;
  #pragma unroll
--                    for (int k = 0; k < nt; k++) {
--                        if (p == P - 1) {
+                     for (int k = 0; k < nt; k++) {
+                         if (p == P - 1) {
 -                            u4_mma<true >(q[k], x[k][j], b0, b1);
--                        } else {
++                            u4_mma<true >(q[k], x[k][j], b_lo, b_hi);
+                         } else {
 -                            u4_mma<false>(q[k], x[k][j], b0, b1);
-+                        for (int k = 0; k < nt; k++) {
-+                            if (p == P - 1) {
-+                                u4_mma<true >(q[k], x[k][j], b0, b1);
-+                            } else {
-+                                u4_mma<false>(q[k], x[k][j], b0, b1);
-+                            }
++                            u4_mma<false>(q[k], x[k][j], b_lo, b_hi);
                          }
                      }
                  }
 diff --git a/ggml/src/ggml-cuda/u4.cu b/ggml/src/ggml-cuda/u4.cu
-index d8e1ed4..bf76509 100644
+index d8e1ed4a4..f72ab29aa 100644
 --- a/ggml/src/ggml-cuda/u4.cu
 +++ b/ggml/src/ggml-cuda/u4.cu
 @@ -4,6 +4,7 @@
@@ -243,15 +208,14 @@ index d8e1ed4..bf76509 100644
  
 -// Only faster than u4_mul_mat with 2 planes (8 bits)
 -template <bool swiglu>
-+// SM86-tuned wide prompt kernel (NW=12, STREAM_B=true, PRELOAD=128): faster for both P=2 (8-bit) and P=3 (12-bit non-SwiGLU)
++// Tuned on an RTX 3090, used on every card: faster than u4_mul_mat for P = 2 (8 bits) and for P = 3 (12 bits) without SwiGLU
 +template <int P, bool swiglu>
  static void u4_run_prompt(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan) {
 -    constexpr int P = 2, nt = 2, N = 8, NW = 8, D = 2;
-+    constexpr int nt = 2, N = 8, NW = 12, D = (P == 2 ? 3 : 2);
++    constexpr int nt = 2, N = 8, NW = 12, D = P == 2 ? 3 : 2;
      constexpr int nbytes_shared = D*N*(128*P/2 + 4)*16;
 -    static_assert(nbytes_shared <= 48*1024, "more needs cudaFuncSetAttribute on every device");
--    const auto fn = u4_mul_mat_wide<P, nt, N, NW, swiglu, D>;
-+    const auto fn = u4_mul_mat_wide<P, nt, N, NW, swiglu, D, 128, true>;
+     const auto fn = u4_mul_mat_wide<P, nt, N, NW, swiglu, D>;
 +    static std::atomic<uint32_t> init_mask{0};
 +    const uint32_t dev_bit = 1u << ctx.device;
 +    if (!(init_mask.load(std::memory_order_relaxed) & dev_bit)) {

@@ -133,11 +133,13 @@ Already have the two model files? `MODELS=/path/to/folder ./install.sh`, and the
 | `PORT` | 8080 | |
 | `TREE` | 1 | 0 uses a plain chain of drafts instead of a tree |
 | `MODELS` | `./models` | folder of the model files |
+| `MMPROJ` | not set | path of Meta's `mmproj` file, for images and video. Add `--no-mmproj-offload` to read them on the CPU: slow, but no extra VRAM |
 | `GLIMMER_ATTN_W8` | 0 | 1 uses a different attention schedule (by ApatheticMioz), same output. It does nothing below about 7,000 tokens of context. Measured 1 to 4 % faster on two other RTX 3090s and 2 to 6 % slower on mine, so try both |
 | `GLIMMER_MASK_FREE` | 1 | compares token positions on the GPU instead of storing a large attention mask (by ApatheticMioz), same output. Saves about 700 MB of VRAM at 524288 context, less at smaller sizes. 0 turns it off |
 | `GLIMMER_CHAT_CACHE` | 1 | for several chats with a long shared system prompt: keeps them in the prompt cache so that switching between them reads less again. 0 uses llama.cpp's cache rules |
 | `SPEC_TREE_TOTAL` | 32 | with several slots: how many guesses all draft trees of one step may have together. Above 32 the kernels read the weights twice |
 | `GGML_CUDA_U4_PROMPT_BITS` | not set | `8,12,12` reads prompts about 15 % faster by rounding part of the calculation to 8 instead of 12 bits (by KarmaKomodo). `8` rounds all of it: about 30 % faster, but clearly less accurate. **Both change the output a little**, see [below](#does-it-change-the-output) |
+| `LLAMA_DFLASH_CONV_Q4U` | 0 | 1 stores ten layers of the drafter in 4 instead of 16 bits (by GoudaCouda). Saves about 150 MB of VRAM. The drafts change, so the same seed can give another text, but the big model still checks every token. Speed: 2.6 % faster for the author, no difference in my short test |
 
 To keep chats over a restart of the server, create a private folder once with `mkdir -p -m 700 ~/.cache/glimmer-prompts`, then use
 `./run.sh --cache-disk ~/.cache/glimmer-prompts --cache-disk-max-size 6144`. Stop the server with Ctrl+C (once) and it saves them;
@@ -204,6 +206,8 @@ several slots, answers are also calculated this way while another slot reads a p
 Parts of the model that a LoRA adapter changes always keep 12 bits, so they do not get faster. The server log says whether the
 setting is on or was ignored because of a wrong value. Tested on the RTX 3090 only.
 
+The kernel that reads prompts (by GoudaCouda) is used on every card, with and without this setting, but only the RTX 3090 was tested.
+
 ## Data in the patch
 
 Two small tables were tuned on recorded coding agent sessions: how to grow the draft tree, and a shortcut for the drafter's
@@ -218,7 +222,7 @@ output layer (averages and six main directions of its hidden state). They contai
   run on normal llama.cpp code.
 - Only tested with one GPU. `install.sh` builds for the first card that `nvidia-smi` lists.
 - Images and video only got a quick test (one image, one short video, both read correctly). They need Meta's `mmproj` file, which
-  the installer does not download: `./run.sh --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --no-mmproj-offload`. This reads
+  the installer does not download: `MMPROJ=mmproj-Muse-Glimmer-1.5-30B-INT4.gguf ./run.sh --no-mmproj-offload`. This reads
   pictures on the CPU, which is slow (20 seconds for one image) but needs no extra VRAM.
 - The longest context tested on the real server was about 146,000 tokens.
 - 300 tokens per second is reached on some answers, not on average. Reading the weights once takes about 15 ms per step, so
